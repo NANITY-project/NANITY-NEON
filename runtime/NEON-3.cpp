@@ -1551,14 +1551,28 @@ static void run_idle_loop(const engine::Config& cfg,
             pinned.push_back(filler[i % filler.size()]);
     }
 
-    // Mutable, not const: a TextSummary compression cycle grows this by
-    // permanently pinning newly-produced summary tokens (see the splice
-    // block inside the main loop below), the same way the original
-    // implant+sink region is pinned here at startup. zram_max_keep_fraction
-    // caps how far that growth is allowed to go before a summary stops
-    // being pinned (still recorded in the ring/index either way — only
-    // whether it re-enters the live cache is capped).
-    size_t keep = pinned.size();
+    // Summary slot: a FIXED run of rows inside the pinned region, rewritten in
+    // place when a chunk is summarised. (Appending a summary at the end of the
+    // cache and then growing `keep` protected the oldest rolling rows instead
+    // of the summary, and shifted `aging` out of step with the cache.)
+    // zram_max_keep_fraction now bounds the slot size; it is at most 256 rows.
+    size_t summary_pos = 0, summary_cap = 0;
+    int32_t summary_filler = 0;
+    std::deque<std::string> slot_summaries;
+    if (chunk_tokens > 0 && compression_kind == IdleCompressionKind::TextSummary) {
+        const size_t limit = (size_t)(zram_max_keep_fraction * (double)cfg.kv_window);
+        const std::vector<int32_t> nl = tok.encode("\n", /*add_bos=*/false);
+        if (limit > pinned.size() && !nl.empty()) {
+            summary_cap = std::min<size_t>(256, limit - pinned.size());
+            summary_filler = nl[0];
+            // After BOS, unless BOS doubles as the chat turn opener.
+            summary_pos = (pinned.size() > 1 && pinned[0] == tok.bos_id && pinned[1] != tok.bos_id) ? 1 : 0;
+            pinned.insert(pinned.begin() + (std::ptrdiff_t)summary_pos, summary_cap, summary_filler);
+        }
+        std::cerr << "[Idle][zRAM] summary slot: " << summary_cap << " rows at position " << summary_pos << "\n";
+    }
+
+    const size_t keep = pinned.size();
     chunk_range_start = keep;
     if (keep >= cfg.kv_window) {
         throw std::runtime_error(
@@ -1657,29 +1671,26 @@ static void run_idle_loop(const engine::Config& cfg,
         ptr.raw_text          = chunk_text;
         zram_ring.push(ptr);
 
-        // Fold the summary into the pinned region permanently — same
-        // ensure_cache_room()/forward() primitives the startup implant and
-        // the vision splice below already use, just growing `keep`
-        // afterward so this survives every future shift too, not only the
-        // next one. zram_max_keep_fraction stops that growth from
-        // eventually crowding out the whole rolling window; a summary that
-        // exceeds it is still recorded in the ring/index, just not pinned.
-        if (!result.splice_text.empty()) {
-            std::vector<int32_t> summary_tokens = tok.encode(" " + result.splice_text, /*add_bos=*/false);
-            double prospective_fraction = (double)(keep + summary_tokens.size()) / (double)cfg.kv_window;
-            if (!summary_tokens.empty() && prospective_fraction <= zram_max_keep_fraction) {
-                ensure_cache_room(cfg, st, summary_tokens.size(), keep);
-                fwd::transformer_forward(cfg, st.mw, summary_tokens, st.cache, logits.data(), pool);
-                st.cached_tokens.insert(st.cached_tokens.end(), summary_tokens.begin(), summary_tokens.end());
-                keep += summary_tokens.size();
-                std::cerr << "[Idle][zRAM] chunk " << ptr.chunk_id << " (" << pending_chunk.size()
-                          << " tok) summarized + pinned (" << summary_tokens.size()
-                          << " tok); keep=" << keep << "/" << cfg.kv_window << "\n";
-            } else {
-                std::cerr << "[Idle][zRAM] chunk " << ptr.chunk_id << " summarized but NOT pinned "
-                          << "(would push keep to " << (100.0 * prospective_fraction) << "% of kv_window, "
-                          << "over the " << (100.0 * zram_max_keep_fraction) << "% cap) — still recorded in ring/index.\n";
+        // Rewrite the summary slot with the newest summaries that fit; the
+        // oldest are dropped from the slot first (the index file keeps all).
+        if (!result.splice_text.empty() && summary_cap > 0) {
+            slot_summaries.push_back(result.splice_text);
+            std::vector<int32_t> rows;
+            while (!slot_summaries.empty()) {
+                std::string joined;
+                for (const auto& s : slot_summaries) joined += " " + s;
+                rows = tok.encode(joined, /*add_bos=*/false);
+                if (rows.size() <= summary_cap) break;
+                slot_summaries.pop_front();
+                rows.clear();
             }
+            const size_t used = rows.size();
+            rows.resize(summary_cap, summary_filler);
+            fwd::kv_cache_rewrite(cfg, st.mw, st.cache, summary_pos, rows, pool);
+            std::copy(rows.begin(), rows.end(), st.cached_tokens.begin() + (std::ptrdiff_t)summary_pos);
+            std::cerr << "[Idle][zRAM] chunk " << ptr.chunk_id << " (" << pending_chunk.size()
+                      << " tok) summarised; slot " << used << "/" << summary_cap << " rows, "
+                      << slot_summaries.size() << " summaries resident\n";
         }
 
         pending_chunk.clear();
