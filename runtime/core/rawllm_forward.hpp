@@ -1295,6 +1295,23 @@ struct KVCache {
         }
     }
 
+    // Optional per-row attention accounting for score-based eviction. Off
+    // (empty) by default. att_mass[pos] = softmax weight that LATER queries put
+    // on this row, summed over layers and heads; att_seen[pos] = how many
+    // (query, layer, head) units could have attended to it. mass/seen is a
+    // rate, so old rows are not favoured merely for being old.
+    std::vector<float> att_mass, att_seen;
+    bool tracking_attention() const { return !att_mass.empty(); }
+    void enable_attention_tracking() { att_mass.assign(capacity, 0.f); att_seen.assign(capacity, 0.f); }
+    float attention_rate(size_t pos) const {
+        return tracking_attention() && att_seen[pos] > 0.f ? att_mass[pos] / att_seen[pos] : 0.f;
+    }
+    void move_attention_rows(size_t dst, size_t src, size_t n) {
+        if (!tracking_attention() || n == 0) return;
+        std::memmove(att_mass.data() + dst, att_mass.data() + src, n * sizeof(float));
+        std::memmove(att_seen.data() + dst, att_seen.data() + src, n * sizeof(float));
+    }
+
     const int8_t* v_row_q(size_t layer, size_t pos) const { return Vq[layer].data() + pos * kv_dim; }
     float v_scale(size_t layer, size_t pos, size_t kv_head) const {
         return Vscale[layer][pos * n_kv_head + kv_head];
@@ -1359,7 +1376,10 @@ inline void kv_cache_shift(KVCache& cache, size_t keep, size_t discard,
                             size_t n_kv_head, size_t head_dim, size_t rope_half,
                             float rope_scale, const float* freqs)
 {
-    if (discard == 0 || cache.length <= keep + discard) return;
+    // `<` not `<=`: discarding everything after `keep` is valid and must shrink
+    // length (it used to return early and leave the cache untouched while the
+    // caller erased its token history).
+    if (discard == 0 || cache.length < keep + discard) return;
     const size_t kv_dim    = n_kv_head * head_dim;
     const size_t tail_len  = cache.length - keep - discard;
 
@@ -1382,6 +1402,7 @@ inline void kv_cache_shift(KVCache& cache, size_t keep, size_t discard,
                      cache.Vscale[li].data() + (keep + discard) * n_kv_head,
                      tail_len * n_kv_head * sizeof(float));
     }
+    cache.move_attention_rows(keep, keep + discard, tail_len);
     cache.length = keep + tail_len;
 }
 
@@ -1617,6 +1638,18 @@ inline void transformer_forward(const engine::Config& cfg,
     double us_norm = 0, us_proj = 0, us_attn = 0, us_resid = 0; // unused, optimized away
 #endif
 
+    std::mutex att_mu;
+    if (cache.tracking_attention() && base_pos + seq <= cache.capacity) {
+        for (size_t r = base_pos; r < base_pos + seq; ++r) {   // new rows start clean
+            cache.att_mass[r] = 0.f;
+            cache.att_seen[r] = 0.f;
+        }
+        for (size_t r = 0; r + 1 < base_pos + seq; ++r) {
+            const size_t later = base_pos + seq - std::max(base_pos, r + 1);
+            cache.att_seen[r] += (float)(later * n_head * cfg.n_layer);
+        }
+    }
+
     for (uint32_t li = 0; li < cfg.n_layer; ++li) {
         const auto& L = mw.layers[li];
 
@@ -1674,6 +1707,7 @@ inline void transformer_forward(const engine::Config& cfg,
             const size_t vstride = kv_dim;
             auto attn_worker = [&] {
                 std::vector<float> scores(base_pos + seq), coeff(base_pos + seq);
+                std::vector<float> mass(cache.tracking_attention() ? base_pos + seq : 0, 0.f);
                 for (;;) {
                     size_t idx = next_unit.fetch_add(1, std::memory_order_relaxed);
                     if (idx >= total_units) break;
@@ -1692,8 +1726,14 @@ inline void transformer_forward(const engine::Config& cfg,
                     // softmax weight and this position's int8 V scale folded into one coefficient
                     for (size_t s2 = 0; s2 < klen; ++s2)
                         coeff[s2] = scores[s2] * inv * cache.v_scale(li, s2, kvh);
+                    if (!mass.empty())   // self-attention excluded
+                        for (size_t s2 = 0; s2 + 1 < klen; ++s2) mass[s2] += scores[s2] * inv;
                     attn_wsum_i8(&attn_out[t * q_dim + hh * head_dim], coeff.data(),
                                  cache.v_row_q(li, 0) + kvh * head_dim, vstride, klen, head_dim);
+                }
+                if (!mass.empty()) {
+                    std::lock_guard<std::mutex> lk(att_mu);
+                    for (size_t r = 0; r < mass.size(); ++r) cache.att_mass[r] += mass[r];
                 }
             };
             size_t ntasks = std::min<size_t>((size_t)nthreads, total_units);
@@ -1794,6 +1834,36 @@ inline void transformer_forward(const engine::Config& cfg,
     // seq=1 here, so proj_all_positions takes the decode/row-parallel path.
     const loader::TensorInfo* out_w = mw.output ? mw.output : mw.token_embd;
     proj_all_positions(*out_w, final_normed.data(), n_embd, out_logits, cfg.n_vocab, 1, pool, mw.output_bias);
+}
+
+// ───────────────────────── in-place row rewrite ─────────────────────────────
+// Recompute rows [pos, pos + tokens.size()) for new content, leaving length and
+// every other row untouched. Used for fixed-size pin and summary slots.
+//
+// Exact for the rewritten rows (causal attention: they depend only on rows
+// before them and on each other). Rows AFTER the slot keep K/V computed against
+// the old content, so they are mildly stale. The caller's next-token logits are
+// not touched, and these scratch queries are not counted as attention.
+inline void kv_cache_rewrite(const engine::Config& cfg, const ModelWeights& mw, KVCache& cache,
+                             size_t pos, const std::vector<int32_t>& tokens, util::ThreadPool& pool)
+{
+    if (tokens.empty()) return;
+    if (pos + tokens.size() > cache.length)
+        throw std::runtime_error("kv_cache_rewrite(): range ends past the cached length");
+    const size_t saved_length = cache.length;
+    std::vector<float> mass, seen, scratch(cfg.n_vocab);
+    const bool tracked = cache.tracking_attention();
+    if (tracked) { mass.swap(cache.att_mass); seen.swap(cache.att_seen); }
+    auto restore = [&] {
+        cache.length = saved_length;
+        if (tracked) { cache.att_mass.swap(mass); cache.att_seen.swap(seen); }
+    };
+    cache.length = pos;
+    try { transformer_forward(cfg, mw, tokens, cache, scratch.data(), pool); }
+    catch (...) { restore(); throw; }
+    restore();
+    if (tracked)
+        for (size_t r = pos; r < pos + tokens.size(); ++r) cache.att_mass[r] = cache.att_seen[r] = 0.f;
 }
 
 } // namespace fwd
