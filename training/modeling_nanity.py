@@ -152,6 +152,29 @@ class NanityConfig:
         )
 
     @classmethod
+    def nanity_200m(cls) -> "NanityConfig":
+        """~202M parameter preset (tied embeddings) for pipeline + architecture
+        testing at a size that trains in minutes-to-hours on one GPU. Keeps the
+        real 200064-token vocab (same tokenizer, same fused-CE chunking path as
+        the 4b) and the same block shape as the 4b: head_dim=128, GQA group of 3
+        (6 heads / 2 KV heads), n_ff = 3 * n_embd. Only width/depth shrink.
+        NOTE: ~154M of the ~202M params ARE the tied embedding table, so only
+        ~48M sit in the 7 transformer blocks -- good for exercising the
+        trainer/export/runtime, not a statement about how a 200M-block model
+        would scale."""
+        return cls(
+            vocab_size=50257,
+            embedding_length=768,
+            block_count=7,
+            attention_head_count=6,
+            attention_head_count_kv=2,
+            attention_key_length=128,
+            feed_forward_length=2304,
+            context_length=8192,
+            tie_embeddings=True,
+        )
+
+    @classmethod
     def nanity_tiny(cls) -> "NanityConfig":
         """~13M parameter preset — NOT a real training config, exists purely
         so train_nanity.py's data/train/checkpoint/resume MECHANICS can be
@@ -170,7 +193,7 @@ class NanityConfig:
         — 2 layers / n_embd=64 has no capacity to learn anything real; it
         exists to prove the pipeline runs, not that the model is good."""
         return cls(
-            vocab_size=200064,
+            vocab_size=50257,
             embedding_length=64,
             block_count=2,
             attention_head_count=4,
