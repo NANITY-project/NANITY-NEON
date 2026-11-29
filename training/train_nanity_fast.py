@@ -20,6 +20,12 @@ What is different from train_nanity_fixed.py (details in each module's docstring
 
 Not supported here (use train_nanity_fixed.py): LoRA, online --teacher KL.
 
+Typical (200M pipeline/architecture test -- same flow, minutes instead of days):
+  python3 train_nanity_fast.py --preset 200m --bench 20 --batch 8 --max-seq-len 2048
+  python3 train_nanity_fast.py --preset 200m --phase warmup --data data/pretrain.bin \\
+      --out checkpoints/nanity_200m --steps 300 --batch 8 --max-seq-len 2048 --grad-accum 4 \\
+      --lr 6e-4 --warmup-steps 20 --save-every 100 --val-every 100 --no-save-state
+
 Typical:
   # 1) probe the config (5 minutes, no data needed)
   python3 train_nanity_fast.py --preset 4b --bench 30 --batch 2 --max-seq-len 8192
@@ -185,6 +191,7 @@ def train(args):
         cfg = NanityConfig(**ck["nanity_config"])
     else:
         cfg = {"4b": NanityConfig.nanity_4b, "1_5b": NanityConfig.nanity_1_5b,
+               "200m": NanityConfig.nanity_200m,
                "tiny": NanityConfig.nanity_tiny}[args.preset]()
     T = args.max_seq_len or cfg.context_length
     if T > cfg.context_length:
@@ -436,7 +443,7 @@ def bench(args, model, opt, cfg, device, T, fpt, peak, doc_aware, need_seg):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a = ap.add_argument
-    a("--preset", choices=["4b", "1_5b", "tiny"], default="4b")
+    a("--preset", choices=["4b", "1_5b", "200m", "tiny"], default="4b")
     a("--phase", choices=["warmup", "distill", "finetune"], default="warmup",
       help="label only (plain CE in all phases here)")
     a("--data"); a("--val-data", dest="val_data"); a("--out", default="checkpoints/nanity")
