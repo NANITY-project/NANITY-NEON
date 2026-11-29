@@ -42,8 +42,10 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "true")
 
 import argparse
 import itertools
+import fnmatch
 import json
 import queue
+import string
 import sys
 import threading
 import time
@@ -64,11 +66,37 @@ def load_tokenizer(spec):
 
 def tokenize_batch(tok, texts, eos_id, dtype):
     """Tokenize a list of documents (Rust, multi-threaded) -> flat array with EOS after each doc."""
-    encs = tok.encode_batch(texts, add_special_tokens=False)
+    # encode_batch_fast skips offsets/alignment data -> much less RAM (falls back on old versions)
+    enc_fn = getattr(tok, "encode_batch_fast", tok.encode_batch)
+    encs = enc_fn(texts, add_special_tokens=False)
     return np.fromiter(
         itertools.chain.from_iterable([*e.ids, eos_id] for e in encs),
         dtype=dtype,
     )
+
+
+def get_text(d, args):
+    """Document text: the --text-field, or a --text-template like "{problem}\\n\\n{solution}"."""
+    tpl = getattr(args, "text_template", None)
+    if not tpl:
+        return d.get(args.text_field) or ""
+    fields = [f for _, f, _, _ in string.Formatter().parse(tpl) if f]
+    if any(not d.get(f) for f in fields):
+        return ""
+    return tpl.format_map(d)
+
+
+def take_batch(it, get, max_docs, max_chars):
+    """Pull documents until max_docs OR max_chars is reached (whichever first).
+    Needed for book-length documents: 1000 books can be ~400MB of text, and the
+    Rust tokenizer's Encoding objects use many times that in RAM."""
+    docs, chars = [], 0
+    for d in it:
+        docs.append(d)
+        chars += len(get(d))
+        if len(docs) >= max_docs or chars >= max_chars:
+            break
+    return docs
 
 
 class Uploader(threading.Thread):
@@ -178,13 +206,16 @@ def run(args, ds, tok, api, state):
     exhausted = interrupted = False
     try:
         while not up.error:
-            docs = list(itertools.islice(it, args.batch_docs))
+            docs = take_batch(it, lambda d: get_text(d, args), args.batch_docs, args.batch_chars)
             if not docs:
                 print("[done] dataset exhausted", flush=True)
                 exhausted = True
                 break
             pending = ds.state_dict()
-            texts = [d[args.text_field] for d in docs if d.get(args.text_field)]
+            texts = [t for t in (get_text(d, args) for d in docs) if t]
+            if not texts and not session_tokens:
+                sys.exit(f"[{args.prefix}] first batch had no usable text. Fields available: {sorted(docs[0].keys())}. "
+                         f"Fix --text-field / --text-template (and --split) for this source.")
             if texts:
                 arr = tokenize_batch(tok, texts, eos_id, dtype)
                 buf.append(arr)
@@ -258,15 +289,22 @@ def build_parser():
     ap.add_argument("--data-files", default=None, help="data_files passed to load_dataset (path or glob in the repo)")
     ap.add_argument("--split", default="train")
     ap.add_argument("--text-field", default="text")
+    ap.add_argument("--text-template", default=None,
+                    help='build text from several fields, e.g. "{problem}\\n\\n{solution}" (overrides --text-field)')
     ap.add_argument("--tokenizer", required=True, help="path to tokenizer.json, or a HF repo id")
     ap.add_argument("--eos-token", required=True, help="document-separator token, must exist in the tokenizer")
     ap.add_argument("--repo-id", required=True, help="destination HF dataset repo, e.g. you/nectar8-tokens")
     ap.add_argument("--prefix", help="folder inside the repo, e.g. fineweb-edu")
     ap.add_argument("--sources", default=None,
                     help="JSON file with a list of sources to process one after another (overrides per-source flags)")
+    ap.add_argument("--only", default=None,
+                    help="with --sources: only run these prefixes (comma-separated, wildcards ok: 'starcoder-*,code')")
+    ap.add_argument("--skip", default=None, help="with --sources: skip these prefixes (comma-separated, wildcards ok)")
     ap.add_argument("--shard-tokens", type=lambda s: int(float(s)), default=100_000_000,
                     help="approx tokens per shard (default 100M). Avoid tiny shards: HF rate-limits commits")
     ap.add_argument("--batch-docs", type=int, default=1000, help="documents tokenized per batch")
+    ap.add_argument("--batch-chars", type=lambda s: int(float(s)), default=8_000_000,
+                    help="also cap each tokenization batch at this many characters (default 8e6); keeps RAM low for long documents like books")
     ap.add_argument("--max-tokens", type=lambda s: int(float(s)), default=0,
                     help="stop after this many tokens in total (across resumes), e.g. 16e9; 0 = whole dataset")
     ap.add_argument("--public", action="store_true", help="create the repo as public (default: private)")
@@ -346,7 +384,17 @@ def main():
 
     with open(args.sources) as f:
         specs = json.load(f)
-    int_keys = {"max_tokens", "shard_tokens"}
+    only = [p.strip() for p in (args.only or "").split(",") if p.strip()]
+    skip = [p.strip() for p in (args.skip or "").split(",") if p.strip()]
+    prefixes = [sp.get("prefix", "") for sp in specs]
+    for p in only + skip:
+        if not any(fnmatch.fnmatch(x, p) for x in prefixes):
+            sys.exit(f"--only/--skip pattern {p!r} matches no prefix in {args.sources}. Prefixes: {prefixes}")
+    specs = [sp for sp in specs
+             if (not only or any(fnmatch.fnmatch(sp.get("prefix", ""), p) for p in only))
+             and not any(fnmatch.fnmatch(sp.get("prefix", ""), p) for p in skip)]
+    print(f"[plan] this machine runs {len(specs)} source(s): {[sp.get('prefix') for sp in specs]}", flush=True)
+    int_keys = {"max_tokens", "shard_tokens", "batch_docs", "batch_chars"}
     for i, spec in enumerate(specs, 1):
         a = copy.copy(args)
         for k, v in spec.items():
