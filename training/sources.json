@@ -1,0 +1,124 @@
+[
+  {
+    "dataset": "HuggingFaceTB/finemath",
+    "config": "finemath-4plus",
+    "prefix": "finemath",
+    "max_tokens": "3e9"
+  },
+  {
+    "dataset": "AI-MO/NuminaMath-CoT",
+    "split": "train",
+    "text_template": "{problem}\n\n{solution}",
+    "prefix": "numinamath",
+    "max_tokens": "5e8"
+  },
+  {
+    "dataset": "nvidia/OpenMathReasoning",
+    "split": "cot",
+    "text_template": "{problem}\n\n{generated_solution}",
+    "prefix": "openmath",
+    "max_tokens": "1e9"
+  },
+  {
+    "dataset": "wikimedia/wikipedia",
+    "config": "20231101.ru",
+    "prefix": "wiki-ru",
+    "max_tokens": "5e8"
+  },
+  {
+    "dataset": "epfml/FineWeb2-HQ",
+    "config": "rus_Cyrl",
+    "prefix": "fineweb2hq-rus",
+    "max_tokens": "2e9"
+  },
+  {
+    "dataset": "epfml/FineWeb2-HQ",
+    "config": "fra_Latn",
+    "prefix": "fineweb2hq-fra",
+    "max_tokens": "2e9"
+  },
+  {
+    "dataset": "epfml/FineWeb2-HQ",
+    "config": "deu_Latn",
+    "prefix": "fineweb2hq-deu",
+    "max_tokens": "2e9"
+  },
+  {
+    "dataset": "wikimedia/wikipedia",
+    "config": "20231101.en",
+    "prefix": "wiki-en",
+    "max_tokens": "1e9"
+  },
+  {
+    "dataset": "common-pile/pre_1929_books_filtered",
+    "prefix": "books",
+    "max_tokens": "3e9"
+  },
+  {
+    "dataset": "common-pile/stackv2_edu_filtered",
+    "prefix": "code",
+    "max_tokens": "3e9"
+  },
+  {
+    "dataset": "bigcode/starcoderdata",
+    "data_dir": "python",
+    "text_field": "content",
+    "prefix": "starcoder-python",
+    "max_tokens": "2.5e8"
+  },
+  {
+    "dataset": "bigcode/starcoderdata",
+    "data_dir": "javascript",
+    "text_field": "content",
+    "prefix": "starcoder-javascript",
+    "max_tokens": "2.5e8"
+  },
+  {
+    "dataset": "bigcode/starcoderdata",
+    "data_dir": "typescript",
+    "text_field": "content",
+    "prefix": "starcoder-typescript",
+    "max_tokens": "2.5e8"
+  },
+  {
+    "dataset": "bigcode/starcoderdata",
+    "data_dir": "java",
+    "text_field": "content",
+    "prefix": "starcoder-java",
+    "max_tokens": "2.5e8"
+  },
+  {
+    "dataset": "bigcode/starcoderdata",
+    "data_dir": "c",
+    "text_field": "content",
+    "prefix": "starcoder-c",
+    "max_tokens": "2.5e8"
+  },
+  {
+    "dataset": "bigcode/starcoderdata",
+    "data_dir": "cpp",
+    "text_field": "content",
+    "prefix": "starcoder-cpp",
+    "max_tokens": "2.5e8"
+  },
+  {
+    "dataset": "bigcode/starcoderdata",
+    "data_dir": "go",
+    "text_field": "content",
+    "prefix": "starcoder-go",
+    "max_tokens": "2.5e8"
+  },
+  {
+    "dataset": "bigcode/starcoderdata",
+    "data_dir": "rust",
+    "text_field": "content",
+    "prefix": "starcoder-rust",
+    "max_tokens": "2.5e8"
+  },
+  {
+    "dataset": "HuggingFaceFW/fineweb-edu",
+    "config": "sample-100BT",
+    "prefix": "fineweb-edu",
+    "max_tokens": "2e10"
+  }
+]
