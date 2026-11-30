@@ -163,7 +163,7 @@ class NanityConfig:
         trainer/export/runtime, not a statement about how a 200M-block model
         would scale."""
         return cls(
-            vocab_size=50257,
+            vocab_size=200064,
             embedding_length=768,
             block_count=7,
             attention_head_count=6,
@@ -193,7 +193,7 @@ class NanityConfig:
         — 2 layers / n_embd=64 has no capacity to learn anything real; it
         exists to prove the pipeline runs, not that the model is good."""
         return cls(
-            vocab_size=50257,
+            vocab_size=200064,
             embedding_length=64,
             block_count=2,
             attention_head_count=4,
