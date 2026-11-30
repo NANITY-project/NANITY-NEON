@@ -26,6 +26,10 @@ Typical (200M pipeline/architecture test -- same flow, minutes instead of days):
       --out checkpoints/nanity_200m --steps 300 --batch 8 --max-seq-len 2048 --grad-accum 4 \\
       --lr 6e-4 --warmup-steps 20 --save-every 100 --val-every 100 --no-save-state
 
+Resumable on rented GPUs (state auto-uploaded to the Hub; re-run the SAME command anywhere to continue):
+  python3 train_nanity_fast.py --preset 1_5b --auto-resume --resume-repo you/nanity-1_5b-resume \\
+      --data hf://you/your-dataset/pretrain.bin --tokenizer gpt2 --out checkpoints/r1 --tokens 5e9 ...
+
 Typical:
   # 1) probe the config (5 minutes, no data needed)
   python3 train_nanity_fast.py --preset 4b --bench 30 --batch 2 --max-seq-len 8192
@@ -62,6 +66,7 @@ import train_nanity_fixed as tnf                               # noqa: E402  (to
 from nanity_fast import FastNanity, flops_per_token, peak_tflops_for   # noqa: E402
 from fused_ce import fused_linear_ce, linear_ce_per_token      # noqa: E402
 import packed_data as pdata                                    # noqa: E402
+import hf_resume as hfr                                        # noqa: E402  (--auto-resume)
 
 
 def cosine_lr(step, warmup, total, lr_max, lr_min):
@@ -77,7 +82,8 @@ def cosine_lr(step, warmup, total, lr_max, lr_min):
 # checkpoints: small bf16 weights file (export/HF) + full fp32 resume state
 # --------------------------------------------------------------------------- #
 
-def save_all(model, opt, step, loss_val, out_dir: Path, cfg, meta, hf, save_state, upload_state):
+def save_all(model, opt, step, loss_val, out_dir: Path, cfg, meta, hf, save_state, upload_state,
+             rsync=None):
     out_dir.mkdir(parents=True, exist_ok=True)
     wpath = out_dir / f"ckpt_{step:07d}.pt"
     sd = {k: (v.detach().to(torch.bfloat16) if v.is_floating_point() else v)
@@ -102,6 +108,8 @@ def save_all(model, opt, step, loss_val, out_dir: Path, cfg, meta, hf, save_stat
         print(f"[ckpt] saved {spath} ({spath.stat().st_size / 1e9:.1f} GB, fp32 master + Adam)")
         if hf is not None and upload_state:
             hf.upload_async(spath)
+        if rsync is not None:               # --auto-resume: queue the state for the resume repo
+            rsync.submit(step, spath, loss_val)
     return wpath
 
 
@@ -184,6 +192,21 @@ def train(args):
         print("[hw] CPU smoke-test mode (fp32)")
     setup_tunableop(args.tunableop)
 
+    # ---- --auto-resume: Hub sync of the resume state + pick the newest state to resume from ----
+    rsync, stop = None, None
+    if args.auto_resume:
+        if not args.save_state:
+            sys.exit("--auto-resume needs the fp32 resume state; remove --no-save-state")
+        repo = args.resume_repo or (f"{args.hf_repo}-resume" if args.hf_repo else None)
+        if not repo:
+            sys.exit("--auto-resume needs --resume-repo owner/name (or --hf-repo, which implies owner/name-resume)")
+        rsync = hfr.ResumeSync(repo, token=args.hf_token, private=not args.hf_public)
+        rsync.args = hfr.args_dict(args)
+        atexit.register(rsync.wait)
+        if not args.resume and not args.bench:
+            args.resume = hfr.pick_resume(Path(args.out), rsync, args)
+        hfr.write_local_args(args.out, args)
+
     # ---- config / resume -------------------------------------------------
     ck = None
     if args.resume:
@@ -247,6 +270,9 @@ def train(args):
     # ---- data ----------------------------------------------------------------
     if not args.data:
         sys.exit("--data is required")
+    args.data = hfr.resolve_data(args.data, "data", args.hf_token)
+    if args.val_data:
+        args.val_data = hfr.resolve_data(args.val_data, "data", args.hf_token)
     tok = tnf.load_tokenizer(args.tokenizer)
     pad_id = tok.pad_token_id or 0
 
@@ -294,6 +320,12 @@ def train(args):
         steps = int(steps_per_epoch * args.max_epochs)
         print(f"[budget] clipped to --max-epochs {args.max_epochs}: {steps} steps (pass --max-epochs 0 to disable)")
 
+    if args.auto_resume and start_step >= steps:
+        print(f"[auto-resume] state is at step {start_step} >= {steps} total steps: run already complete, nothing to do")
+        if rsync is not None:
+            rsync.wait()
+        return
+
     meta = {"data_path": args.data, "data_sha256": None, "tokenizer_hf": args.tokenizer,
             "phase": args.phase, "teacher_hf": None, "seed": args.seed,
             "optimizer": {"type": "AdamW", "lr": args.lr, "betas": [0.9, args.beta2], "eps": 1e-6,
@@ -319,6 +351,8 @@ def train(args):
     t_log, skipped = time.time(), 0
     opt.zero_grad(set_to_none=True)
     print(f"[train] phase={args.phase} steps {start_step}->{steps}  lr={args.lr:.2e}")
+    if args.auto_resume:
+        stop = hfr.StopFlag()               # Ctrl-C / SIGTERM -> save + upload at the next step boundary
 
     for step in range(start_step, steps):
         lr = cosine_lr(step, args.warmup_steps, steps, args.lr, lr_min)
@@ -377,15 +411,23 @@ def train(args):
                 bad += 1
                 if args.early_stop_patience > 0 and bad >= args.early_stop_patience:
                     print(f"[early-stop] no val improvement in {bad} checks (best step {best_step})")
-                    save_all(model, opt, done, last_loss, out_dir, cfg, meta, hf, args.save_state, args.hf_upload_state)
+                    save_all(model, opt, done, last_loss, out_dir, cfg, meta, hf, args.save_state, args.hf_upload_state,
+                             rsync)
                     break
 
-        if done % args.save_every == 0 or done == steps:
-            save_all(model, opt, done, last_loss, out_dir, cfg, meta, hf, args.save_state, args.hf_upload_state)
+        stopping = stop is not None and stop.flag
+        if done % args.save_every == 0 or done == steps or stopping:
+            save_all(model, opt, done, last_loss, out_dir, cfg, meta, hf, args.save_state, args.hf_upload_state,
+                             rsync)
+        if stopping:
+            print(f"[stop] saved state at step {done}; exiting (re-run the same command to resume)")
+            break
     loader.close()
     print("[train] done")
+    if rsync is not None:
+        rsync.wait()                        # make sure the final state is on the Hub before exporting
 
-    if not args.no_auto_export:
+    if not args.no_auto_export and not (stop is not None and stop.flag):
         final = sorted(out_dir.glob("ckpt_[0-9]*.pt"))[-1]
         tnf.export_gguf(str(final), str(out_dir / "nanity_final.gguf"),
                         tokenizer_source_gguf=args.tokenizer_gguf,
@@ -495,6 +537,10 @@ def main():
     a("--hf-public", dest="hf_public", action="store_true")
     a("--hf-upload-state", dest="hf_upload_state", action="store_true",
       help="also upload the big fp32 resume state to the Hub")
+    a("--auto-resume", dest="auto_resume", action="store_true",
+      help="sync the fp32 resume state to a Hub model repo after every save and, at startup, resume from the "
+           "newest state (local or Hub) automatically. Re-run the SAME command to continue.")
+    a("--resume-repo", dest="resume_repo", help="Hub model repo for resume states (default: <--hf-repo>-resume)")
     a("--no-auto-export", dest="no_auto_export", action="store_true")
     a("--export-quant", dest="export_quant", default="F16", choices=["F32", "F16", "Q4_0"])
     args = ap.parse_args()
