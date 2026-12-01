@@ -57,6 +57,8 @@ import argparse
 import atexit
 import json
 import math
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -124,6 +126,65 @@ def save_all(model, opt, step, loss_val, out_dir: Path, cfg, meta, hf, save_stat
         if rsync is not None:               # --auto-resume: queue the state for the resume repo
             rsync.submit(step, spath, loss_val)
     return wpath
+
+
+class GGUFExporter:
+    """Turns a saved ckpt_*.pt into a GGUF in a separate CPU-only process, so training
+    keeps running, then queues it for upload. One export at a time."""
+
+    def __init__(self, out_dir: Path, args, rsync):
+        self.dir, self.args, self.rsync, self.job = out_dir / "gguf", args, rsync, None
+
+    def start(self, ckpt: Path, step: int):
+        self.poll()
+        if self.job is not None:
+            print(f"[gguf] step {step}: previous export still running, skipped", flush=True)
+            return
+        self.dir.mkdir(parents=True, exist_ok=True)
+        src = self.dir / "export_input.pt"          # own link: ckpt rotation cannot delete it
+        src.unlink(missing_ok=True)
+        try:
+            os.link(ckpt, src)
+        except OSError:
+            shutil.copy(ckpt, src)
+        out = self.dir / f"step_{step:07d}.gguf"
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); import train_nanity_fixed as t; "
+                "t.export_gguf(sys.argv[2], sys.argv[3], tokenizer_source_gguf=sys.argv[4] or None, "
+                "tokenizer_hf=None if sys.argv[4] else sys.argv[5], quant=sys.argv[6])")
+        env = dict(os.environ, CUDA_VISIBLE_DEVICES="", HIP_VISIBLE_DEVICES="", ROCR_VISIBLE_DEVICES="")
+        log = open(self.dir / "export.log", "w")
+        proc = subprocess.Popen([sys.executable, "-c", code, str(_here.resolve()), str(src),
+                                 str(out) + ".part", self.args.tokenizer_gguf or "", self.args.tokenizer,
+                                 self.args.export_quant], stdout=log, stderr=subprocess.STDOUT, env=env)
+        self.job = (proc, out, src, step)
+
+    def poll(self, wait: bool = False):
+        if self.job is None:
+            return
+        proc, out, src, step = self.job
+        if wait:
+            proc.wait()
+        if proc.poll() is None:
+            return
+        self.job = None
+        src.unlink(missing_ok=True)
+        if proc.returncode != 0:
+            print(f"[gguf] WARNING: export of step {step} failed, training continues. "
+                  f"See {self.dir / 'export.log'}", flush=True)
+            return
+        os.replace(str(out) + ".part", out)
+        for old in sorted(self.dir.glob("step_*.gguf"))[:-2]:
+            old.unlink()
+        print(f"[gguf] test model ready: {out} ({out.stat().st_size / 1e9:.2f} GB)", flush=True)
+        if self.rsync is not None:
+            self.rsync.submit_files({f"gguf/{out.name}": out}, f"gguf step {step}",
+                                    keep_pattern=r"gguf/step_(\d+)\.gguf", keep=2)
+
+    def cancel(self):
+        if self.job is not None:
+            self.job[0].kill()
+            self.job[0].wait()
+            self.job = None
 
 
 # --------------------------------------------------------------------------- #
@@ -286,6 +347,11 @@ def train(args):
     # ---- data ----------------------------------------------------------------
     if bool(args.data) == bool(args.shards):
         sys.exit("pass exactly one of --data or --shards")
+    if args.tokens == "all":
+        if not args.shards:
+            sys.exit("--tokens all only works with --shards")
+        if args.decay_match:
+            sys.exit("--tokens all cannot be combined with --decay-match; give a number")
     if args.shards:
         if not (args.steps or args.tokens):
             sys.exit("--shards needs --steps or --tokens (it fixes the learning-rate schedule)")
@@ -387,7 +453,19 @@ def train(args):
     # ---- step budget -----------------------------------------------------------
     tokens_per_step = B * T * accum
     steps = args.steps
-    if args.tokens:
+    if args.tokens == "all":
+        old = saved_data.get("schedule") if saved_data else None
+        if old and (start_step >= old["steps"] or
+                    (old["decay_start"] is not None and start_step > old["decay_start"])):
+            steps = old["steps"]
+            print(f"[budget] --tokens all: keeping {steps} steps (the run is already decaying or finished)")
+        else:
+            # padding is tiny with split documents; 0.2% spare covers dropped leftover rows
+            steps = int(0.998 * total_tokens // tokens_per_step)
+            print(f"[budget] --tokens all: {total_tokens / 1e9:.3f}B tokens in the repo now -> {steps} steps")
+        if steps < 1:
+            sys.exit("[budget] not enough data for a single optimizer step")
+    elif args.tokens:
         steps = math.ceil(args.tokens / tokens_per_step)
     steps = steps or 50000
     if plan is not None:
@@ -432,7 +510,7 @@ def train(args):
         if decay_pats:
             need["decay"] = (steps - decay_start) * tokens_per_step
         for k, n in need.items():
-            if n > 0.98 * phase_tokens[k]:
+            if args.tokens != "all" and n > 0.98 * phase_tokens[k]:
                 print(f"[budget] WARNING: the {k} phase asks for {n / 1e9:.3f}B tokens (incl. padding) and "
                       f"has {phase_tokens[k] / 1e9:.3f}B. It may run out; leave about 2-3% spare.")
 
@@ -476,6 +554,26 @@ def train(args):
     else:
         loader = pdata.PackedLoader(train_rows, B, args.seed, doc_aware, need_seg,
                                     start_micro=start_step * accum, pin=(device == "cuda"))
+
+    metrics_path = out_dir / "metrics.jsonl"
+    if rsync is not None:
+        if not metrics_path.exists():
+            try:
+                rsync.download_if_exists("metrics.jsonl", out_dir)      # history from before a wipe
+            except Exception as e:
+                print(f"[resume-sync] could not fetch earlier metrics: {e!r}")
+        rsync.sidecars = {"metrics.jsonl": metrics_path}
+        files = hfr.run_bundle(_here, out_dir, args.argv, args.hf_token, args.val_data_arg)
+        rsync.submit_files(files, f"code + run command (from step {start_step})")
+
+    def metric(kind, **kw):
+        with open(metrics_path, "a") as f:
+            f.write(json.dumps({"type": kind, "time": int(time.time()), **kw}) + "\n")
+
+    every = args.gguf_every if args.gguf_every is not None else (args.save_every if args.auto_resume else 0)
+    if every % args.save_every:
+        sys.exit("--gguf-every must be a multiple of --save-every")
+    exporter = GGUFExporter(out_dir, args, rsync)
 
     def data_state():       # positions after the last COMPLETED optimizer step
         return None if plan is None else {"source": store.id, "plans": plans, "positions": dict(positions),
@@ -553,6 +651,8 @@ def train(args):
             print(f"[step {done:7d}/{steps}]{tag} loss={last_loss:.4f} think={th:.4f} answer={an:.4f} "
                   f"gnorm={last_gn.item():.2f} lr={lr:.2e} tok/s={tps:,.0f} MFU={mfu} "
                   f"mem={mem:.0f}GB tokens={done * tokens_per_step / 1e9:.3f}B eta={eta_h:.1f}h", flush=True)
+            metric("train", step=done, loss=last_loss, lr=lr, tok_s=tps)
+            exporter.poll()
             for t in (s_loss, s_think, c_think, s_ans, c_ans):
                 t.zero_()
             real_tokens, t_log = 0, time.time()
@@ -560,6 +660,7 @@ def train(args):
         if val_rows is not None and done % args.val_every == 0:
             m = evaluate(model, val_rows, args, device, doc_aware, need_seg, args.val_batches)
             print(f"[val  {done:7d}] loss={m['loss']:.4f} think={m['think_loss']:.4f} answer={m['answer_loss']:.4f}")
+            metric("val", step=done, loss=m["loss"])
             track = m["answer_loss"] if not math.isnan(m["answer_loss"]) else m["loss"]
             if track < best - args.early_stop_min_delta:
                 best, bad, best_step = track, 0, done
@@ -576,28 +677,48 @@ def train(args):
             save_all(model, opt, done, last_loss, out_dir, cfg, meta, hf, args.save_state, args.hf_upload_state,
                              rsync, data_state())
             saved_step = done
+            if every and done % every == 0 and done < steps and not stopping:
+                exporter.start(out_dir / f"ckpt_{done:07d}.pt", done)
         if stopping:
             print(f"[stop] saved state at step {done}; exiting (re-run the same command to resume)")
             break
     loader.close()
+    complete = not exhausted
     if exhausted:
         if plan is None:
             raise RuntimeError("data loader ended unexpectedly")
         if done > saved_step:
             save_all(model, opt, done, last_loss, out_dir, cfg, meta, hf, args.save_state,
                      args.hf_upload_state, rsync, data_state())
-        print(f"[shards] out of {phase} data at step {done}/{steps}. Upload more {phase} shards and re-run "
-              f"the same command to continue.")
+        if args.tokens == "all" and done >= 0.98 * steps:
+            complete = True
+            print(f"[shards] all data used at step {done}/{steps}: run complete.")
+        else:
+            print(f"[shards] out of {phase} data at step {done}/{steps}. Upload more {phase} shards and "
+                  f"re-run the same command to continue.")
     print("[train] done")
+    stopped = stop is not None and stop.flag
+    if stopped:
+        exporter.cancel()
+    else:
+        exporter.poll(wait=True)
     if rsync is not None:
         rsync.wait()                        # make sure the final state is on the Hub before exporting
 
-    if not args.no_auto_export and not exhausted and not (stop is not None and stop.flag):
+    if complete and not stopped:
         final = sorted(out_dir.glob("ckpt_[0-9]*.pt"))[-1]
-        tnf.export_gguf(str(final), str(out_dir / "nanity_final.gguf"),
-                        tokenizer_source_gguf=args.tokenizer_gguf,
-                        tokenizer_hf=None if args.tokenizer_gguf else args.tokenizer,
-                        quant=args.export_quant)
+        gguf_path = out_dir / "nanity_final.gguf"
+        if not args.no_auto_export:
+            tnf.export_gguf(str(final), str(gguf_path),
+                            tokenizer_source_gguf=args.tokenizer_gguf,
+                            tokenizer_hf=None if args.tokenizer_gguf else args.tokenizer,
+                            quant=args.export_quant)
+        if rsync is not None:
+            files = {"final/model.pt": final, "metrics.jsonl": metrics_path}
+            if not args.no_auto_export:
+                files["final/nanity_final.gguf"] = gguf_path
+            rsync.submit_files(files, f"final model (step {done})")
+            rsync.wait()
 
 
 # --------------------------------------------------------------------------- #
@@ -676,7 +797,12 @@ def main():
     a("--cache-dir", dest="cache_dir", help="where packed row files are cached (default: next to --data)")
     # budget
     a("--steps", type=int, default=None, help="OPTIMIZER steps")
-    a("--tokens", type=float, default=None, help="total token budget (alternative to --steps), e.g. 12e9")
+    a("--tokens", type=lambda v: "all" if v == "all" else float(v), default=None,
+      help="total token budget (alternative to --steps), e.g. 12e9; with --shards, 'all' = every token "
+           "in the repo right now")
+    a("--gguf-every", dest="gguf_every", type=int, default=None,
+      help="export a test GGUF in the background every N steps (multiple of --save-every; 0 = off; "
+           "default: every save when --auto-resume)")
     a("--batch", type=int, default=2, help="rows of --max-seq-len tokens per micro-batch")
     a("--grad-accum", dest="grad_accum", type=int, default=16)
     a("--max-seq-len", dest="max_seq_len", type=int, default=None)
@@ -724,6 +850,10 @@ def main():
     a("--no-auto-export", dest="no_auto_export", action="store_true")
     a("--export-quant", dest="export_quant", default="F16", choices=["F32", "F16", "Q4_0"])
     args = ap.parse_args()
+    args.argv = sys.argv[1:]
+    args.val_data_arg = args.val_data
+    if args.tokens == "all" and args.steps:
+        sys.exit("give --steps or --tokens all, not both")
     if not args.bench and not (args.steps or args.tokens):
         args.steps = None  # falls back to 50000 inside train()
     train(args)
