@@ -293,6 +293,6 @@ def pick_resume(out_dir, sync: ResumeSync, args) -> Optional[str]:
     if prev:
         for k, old, new in diff_args(prev, args_dict(args)):
             tag = ("  <-- data position will NOT line up with the previous run"
-                   if k in DATA_POSITION_ARGS else "")
+                   if k in DATA_POSITION_ARGS and not getattr(args, "shards", None) else "")
             print(f"[auto-resume] WARNING: --{k.replace('_', '-')} changed: {old!r} -> {new!r}{tag}")
     return str(path)
