@@ -18,6 +18,8 @@ How it works
   * Documents longer than T are cut into pieces of at most T (nothing is thrown away; only
     the one prediction across each cut is lost).
   * Plain pretraining: every token is a loss target, no token is marked "answer".
+  * Optional stable -> decay: shards matching --decay-match are held back from the stable
+    phase. Each phase has its own plan and position; the trainer switches at a fixed step.
   * One pass: nothing is repeated. When the plan runs out, the loader ends.
   * Rows left over at the end of a group (fewer than --batch) are not trained on.
 
@@ -27,7 +29,9 @@ moving the position (but it changes what one optimizer step means for --steps).
 """
 from __future__ import annotations
 
+import fnmatch
 import json
+import os
 import queue
 import re
 import shutil
@@ -145,6 +149,26 @@ def interleave(paths):
         by.setdefault(p.rsplit("/", 1)[0], []).append(p)
     keyed = [((i + 0.5) / len(v), d, p) for d, v in by.items() for i, p in enumerate(v)]
     return [p for _, _, p in sorted(keyed)]
+
+
+def split_decay(shards: dict, patterns):
+    """-> (stable shards, decay shards). A pattern (shell wildcards) matches a shard's
+    folder ("best-wiki", "best-*") or its path ("fineweb-edu/fineweb-edu_0015*.bin").
+    Every pattern must match something, so a typo cannot leak the best data into stable."""
+    decay, used = {}, set()
+    for rel, n in shards.items():
+        for pat in patterns:
+            if fnmatch.fnmatchcase(rel.rsplit("/", 1)[0], pat) or fnmatch.fnmatchcase(rel, pat):
+                decay[rel] = n
+                used.add(pat)
+    unused = [x for x in patterns if x not in used]
+    if unused:
+        raise ValueError(f"--decay-match {unused} matches no shard. Upload the decay shards first, "
+                         f"or fix the pattern. Folders found: {sorted({r.rsplit('/', 1)[0] for r in shards})}")
+    stable = {k: v for k, v in shards.items() if k not in decay}
+    if not stable:
+        raise ValueError("--decay-match matches every shard; nothing is left for the stable phase")
+    return stable, decay
 
 
 def make_plan(shards: dict, mix: int, meta: dict, batch: int, T: int, seed: int) -> dict:
@@ -274,6 +298,21 @@ class _Prefetch(threading.Thread):
 # loader
 # --------------------------------------------------------------------------- #
 
+def remove_stale_runs(cache_dir):
+    """Delete scratch folders left by runs that were killed. Folders are named
+    run_<pid>_*; one whose process is still alive is left alone."""
+    for d in Path(cache_dir).glob("run_*_*"):
+        try:
+            pid = int(d.name.split("_")[1])
+            if pid == os.getpid():
+                continue
+            os.kill(pid, 0)                     # signal 0: only checks that the pid exists
+        except ProcessLookupError:
+            print(f"[shards] removing scratch files of a dead run: {d}", flush=True)
+            shutil.rmtree(d, ignore_errors=True)
+        except (ValueError, PermissionError):
+            pass
+
 class ShardLoader:
     """Same batches as packed_data.PackedLoader. Each batch also carries b["data_pos"],
     the position to resume from once that batch has been trained on. (The loader reads
@@ -285,7 +324,8 @@ class ShardLoader:
         self.doc_aware, self.need_seg, self.pin = doc_aware, need_seg, pin
         self.pos = dict(position or {"group": 0, "batch": 0})
         Path(cache_dir).mkdir(parents=True, exist_ok=True)
-        self.work = Path(tempfile.mkdtemp(prefix="run_", dir=cache_dir))
+        remove_stale_runs(cache_dir)
+        self.work = Path(tempfile.mkdtemp(prefix=f"run_{os.getpid()}_", dir=cache_dir))
         self.q: queue.Queue = queue.Queue(maxsize=depth)
         self._stop = threading.Event()
         self._t = threading.Thread(target=self._run, daemon=True)
@@ -300,9 +340,9 @@ class ShardLoader:
                 pass
 
     def _run(self):
+        nxt = None
         try:
             g, start, n, B = self.pos["group"], self.pos["batch"], len(self.plan["groups"]), self.plan["batch"]
-            nxt = None
             while g < n and not self._stop.is_set():
                 cur = nxt.take() if nxt else _Group(self.store, self.plan, g, self.pad_id, self.work)
                 nxt = (_Prefetch(self.store, self.plan, g + 1, self.pad_id, self.work)
@@ -330,6 +370,13 @@ class ShardLoader:
             self._put(None)
         except Exception as e:
             self._put(e)
+        finally:
+            if self._stop.is_set():
+                if nxt is not None:             # do not leave a half-built next group behind
+                    nxt.join()
+                    if nxt.result is not None:
+                        nxt.result.close()
+                shutil.rmtree(self.work, ignore_errors=True)
 
     def __iter__(self):
         while True:
@@ -342,5 +389,5 @@ class ShardLoader:
 
     def close(self):
         self._stop.set()
-        self._t.join(timeout=5)
+        self._t.join()                          # may wait for a download that is in flight
         shutil.rmtree(self.work, ignore_errors=True)
