@@ -33,8 +33,8 @@ Resumable on rented GPUs (state auto-uploaded to the Hub; re-run the SAME comman
 From stream_tokenize.py shards (see shard_data.py; --tokenizer MUST be the one the shards were made with):
   python3 train_nanity_fast.py --preset 4b --shards hf://you/your-token-shards --tokenizer you/your-tokenizer \
       --auto-resume --resume-repo you/nanity-resume --out checkpoints/r1 --tokens 12e9 --batch 2 --grad-accum 32
-  # stable -> decay: put the best data in its own folder(s) of the shard repo, then add
-  #   --tokens 27e9 --decay-tokens 4e9 --decay-match 'best-*'
+  # stable -> decay on the same mixed data:  --tokens 27e9 --decay-tokens 4e9
+  # (add --decay-match 'best-*' only to end on separate folders)
 
 Typical:
   # 1) probe the config (5 minutes, no data needed)
@@ -291,15 +291,15 @@ def train(args):
             sys.exit("--shards needs --steps or --tokens (it fixes the learning-rate schedule)")
         if args.freeze_unseen_vocab:
             sys.exit("--freeze-unseen-vocab is not supported with --shards")
-        if args.shard_mix < 1:
-            sys.exit("--shard-mix must be at least 1")
+        if args.shard_mix < 1 or args.shard_slice < 1:
+            sys.exit("--shard-mix and --shard-slice must be at least 1")
         if args.resume and not saved_data and not args.shard_start_fresh:
             sys.exit("the resumed checkpoint has no saved shard position; pass --shard-start-fresh "
                      "to keep its weights/step and start reading shards from the beginning")
-    if bool(args.decay_match) != bool(args.decay_tokens):
-        sys.exit("the decay phase needs both --decay-match and --decay-tokens")
+    if args.decay_match and not args.decay_tokens:
+        sys.exit("--decay-match needs --decay-tokens")
     if args.decay_match and not args.shards:
-        sys.exit("--decay-match / --decay-tokens only work with --shards")
+        sys.exit("--decay-match only works with --shards")
     if args.data:
         args.data = hfr.resolve_data(args.data, "data", args.hf_token)
     if args.val_data:
@@ -346,7 +346,8 @@ def train(args):
                           f"{len(plans[name]['groups'])}, batch {positions[name]['batch']} "
                           f"({added} new shards appended)")
                 else:
-                    plans[name] = sdata.make_plan(part, args.shard_mix, smeta, B, T, args.seed)
+                    plans[name] = sdata.make_plan(part, args.shard_mix, smeta, B, T, args.seed,
+                                                  int(args.shard_slice))
                     positions[name] = {"group": 0, "batch": 0}
             if saved_data and saved_data["source"] != store.id:
                 print(f"[shards] WARNING: source changed: {saved_data['source']} -> {store.id} "
@@ -404,7 +405,7 @@ def train(args):
             print(f"[budget] clipped to --max-epochs {args.max_epochs}: {steps} steps (pass --max-epochs 0 to disable)")
 
     decay_start = None
-    if decay_pats:
+    if args.decay_tokens:
         decay_steps = math.ceil(args.decay_tokens / tokens_per_step)
         decay_start = steps - decay_steps
         if decay_start <= args.warmup_steps:
@@ -424,10 +425,11 @@ def train(args):
         print(f"[budget] WARNING: schedule changed on resume ({changed})")
     if decay_start is not None:
         print(f"[decay] stable until step {decay_start}, then decay for {steps - decay_start} steps "
-              f"(lr {args.lr:.2e} -> {args.lr * args.min_lr_ratio:.2e}) on the held-back shards")
+              f"(lr {args.lr:.2e} -> {args.lr * args.min_lr_ratio:.2e}) on "
+              f"{'the held-back shards' if decay_pats else 'the same mixed data'}")
     if plan is not None:
-        need = {"stable": (decay_start if decay_start is not None else steps) * tokens_per_step}
-        if decay_start is not None:
+        need = {"stable": (decay_start if decay_pats else steps) * tokens_per_step}
+        if decay_pats:
             need["decay"] = (steps - decay_start) * tokens_per_step
         for k, n in need.items():
             if n > 0.98 * phase_tokens[k]:
@@ -440,8 +442,8 @@ def train(args):
             rsync.wait()
         return
 
-    def phase_of(step):
-        return "decay" if decay_start is not None and step >= decay_start else "stable"
+    def phase_of(step):     # which DATA set; without --decay-match only the learning rate changes
+        return "decay" if decay_pats and step >= decay_start else "stable"
 
     phase = phase_of(start_step)
     if plan is not None:
@@ -547,7 +549,7 @@ def train(args):
             mfu = f"{100 * tps * fpt / (peak * 1e12):.1f}%" if peak else "n/a"
             mem = torch.cuda.max_memory_allocated() / 1e9 if device == "cuda" else 0.0
             eta_h = (steps - done) * (dt / n) / 3600
-            tag = f" {phase}" if decay_start is not None else ""
+            tag = "" if decay_start is None else (" decay" if step >= decay_start else " stable")
             print(f"[step {done:7d}/{steps}]{tag} loss={last_loss:.4f} think={th:.4f} answer={an:.4f} "
                   f"gnorm={last_gn.item():.2f} lr={lr:.2e} tok/s={tps:,.0f} MFU={mfu} "
                   f"mem={mem:.0f}GB tokens={done * tokens_per_step / 1e9:.3f}B eta={eta_h:.1f}h", flush=True)
@@ -657,10 +659,13 @@ def main():
     a("--shard-mix", dest="shard_mix", type=int, default=4,
       help="shards shuffled together as one group (fixed when the run starts)")
     a("--decay-match", dest="decay_match",
-      help="shards held back for a final decay phase: comma-separated wildcards on the folder name or shard "
-           "path, e.g. 'best-*'. LR becomes warmup -> flat -> cosine decay (needs --decay-tokens)")
+      help="optional: shards held back for the decay phase only: comma-separated wildcards on the folder "
+           "name or shard path, e.g. 'best-*' (needs --decay-tokens)")
     a("--decay-tokens", dest="decay_tokens", type=float, default=None,
-      help="size of the decay phase, INCLUDED in --tokens/--steps, e.g. 4e9")
+      help="LR becomes warmup -> flat -> cosine decay over this many final tokens (INCLUDED in "
+           "--tokens/--steps), e.g. 4e9")
+    a("--shard-slice", dest="shard_slice", type=float, default=1.1e8,
+      help="read bigger shard files in pieces of at most this many tokens (fixed when the run starts)")
     a("--shard-cache", dest="shard_cache", help="scratch folder for shard downloads/packing (default: ./shard_cache)")
     a("--shard-start-fresh", dest="shard_start_fresh", action="store_true",
       help="allow resuming a checkpoint without a saved shard position, reading shards from the start")
