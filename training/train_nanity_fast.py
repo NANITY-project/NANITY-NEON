@@ -30,6 +30,10 @@ Resumable on rented GPUs (state auto-uploaded to the Hub; re-run the SAME comman
   python3 train_nanity_fast.py --preset 1_5b --auto-resume --resume-repo you/nanity-1_5b-resume \\
       --data hf://you/your-dataset/pretrain.bin --tokenizer gpt2 --out checkpoints/r1 --tokens 5e9 ...
 
+From stream_tokenize.py shards (see shard_data.py; --tokenizer MUST be the one the shards were made with):
+  python3 train_nanity_fast.py --preset 4b --shards hf://you/your-token-shards --tokenizer you/your-tokenizer \
+      --auto-resume --resume-repo you/nanity-resume --out checkpoints/r1 --tokens 12e9 --batch 2 --grad-accum 32
+
 Typical:
   # 1) probe the config (5 minutes, no data needed)
   python3 train_nanity_fast.py --preset 4b --bench 30 --batch 2 --max-seq-len 8192
@@ -67,6 +71,7 @@ from nanity_fast import FastNanity, flops_per_token, peak_tflops_for   # noqa: E
 from fused_ce import fused_linear_ce, linear_ce_per_token      # noqa: E402
 import packed_data as pdata                                    # noqa: E402
 import hf_resume as hfr                                        # noqa: E402  (--auto-resume)
+import shard_data as sdata                                     # noqa: E402  (--shards)
 
 
 def cosine_lr(step, warmup, total, lr_max, lr_min):
@@ -83,7 +88,7 @@ def cosine_lr(step, warmup, total, lr_max, lr_min):
 # --------------------------------------------------------------------------- #
 
 def save_all(model, opt, step, loss_val, out_dir: Path, cfg, meta, hf, save_state, upload_state,
-             rsync=None):
+             rsync=None, data_state=None):
     out_dir.mkdir(parents=True, exist_ok=True)
     wpath = out_dir / f"ckpt_{step:07d}.pt"
     sd = {k: (v.detach().to(torch.bfloat16) if v.is_floating_point() else v)
@@ -101,7 +106,7 @@ def save_all(model, opt, step, loss_val, out_dir: Path, cfg, meta, hf, save_stat
         tmp = spath.with_suffix(".tmp")
         torch.save({"step": step, "loss": loss_val, "master": model.state_dict(),
                     "optimizer": opt.state_dict(), "nanity_config": cfg.__dict__,
-                    "train_meta": meta}, tmp)
+                    "train_meta": meta, "data_state": data_state}, tmp)
         tmp.replace(spath)
         for old in sorted(out_dir.glob("state_[0-9]*.pt"))[:-1]:
             old.unlink()
@@ -224,6 +229,9 @@ def train(args):
     ckpt_layers = cfg.n_layer if args.grad_ckpt else args.ckpt_layers
     model = FastNanity(cfg, attn=args.attn, compute_dtype=cd, ckpt_layers=ckpt_layers).to(device)
     start_step = 0
+    saved_data = ck.get("data_state") if ck is not None else None
+    if saved_data and not args.shards and not args.bench:
+        sys.exit("this state was saved by a --shards run; pass --shards to continue it")
     if ck is not None:
         sd = ck["master"] if "master" in ck else ck["model"]
         model.load_state_dict(sd)           # bf16 -> fp32 copy if it is a weights-only file
@@ -268,9 +276,20 @@ def train(args):
         return bench(args, model, opt, cfg, device, T, fpt, peak, doc_aware, need_seg)
 
     # ---- data ----------------------------------------------------------------
-    if not args.data:
-        sys.exit("--data is required")
-    args.data = hfr.resolve_data(args.data, "data", args.hf_token)
+    if bool(args.data) == bool(args.shards):
+        sys.exit("pass exactly one of --data or --shards")
+    if args.shards:
+        if not (args.steps or args.tokens):
+            sys.exit("--shards needs --steps or --tokens (it fixes the learning-rate schedule)")
+        if args.freeze_unseen_vocab:
+            sys.exit("--freeze-unseen-vocab is not supported with --shards")
+        if args.shard_mix < 1:
+            sys.exit("--shard-mix must be at least 1")
+        if args.resume and not saved_data and not args.shard_start_fresh:
+            sys.exit("the resumed checkpoint has no saved shard position; pass --shard-start-fresh "
+                     "to keep its weights/step and start reading shards from the beginning")
+    if args.data:
+        args.data = hfr.resolve_data(args.data, "data", args.hf_token)
     if args.val_data:
         args.val_data = hfr.resolve_data(args.val_data, "data", args.hf_token)
     tok = tnf.load_tokenizer(args.tokenizer)
@@ -287,23 +306,55 @@ def train(args):
         st = os.stat(path)
         return f"{os.path.abspath(path)}|{st.st_size}|{int(st.st_mtime)}|{args.tokenizer}"
 
-    src = open_source(args.data)
-    print(f"[data] {len(src)} documents in {args.data}")
-    cache_dir = args.cache_dir or str(Path(args.data).parent)
-    if args.val_data:
-        train_rows, _, tm = pdata.build_or_load(src, T, pad_id, args.seed, 0.0, 0, fp(args.data), cache_dir)
-        vsrc = open_source(args.val_data)
-        val_rows, _, _ = pdata.build_or_load(vsrc, T, pad_id, args.seed, 0.0, 0, fp(args.val_data), cache_dir)
-    else:
-        train_rows, val_rows, tm = pdata.build_or_load(src, T, pad_id, args.seed, args.val_split,
-                                                       args.val_max_docs, fp(args.data), cache_dir)
-    n_rows = len(train_rows)
-
+    plan, store, position, train_rows, val_rows = None, None, None, None, None
     used_mask = None
-    if args.freeze_unseen_vocab:
-        used_mask = pdata.used_vocab_mask(train_rows, cfg.vocab_size, tok.all_special_ids).to(device)
-        print(f"[vocab] {int(used_mask.sum())}/{cfg.vocab_size} vocab rows appear in the data; "
-              f"gradient of the rest is zeroed")
+    if args.shards:
+        shard_cache = Path(args.shard_cache or "shard_cache")
+        try:
+            store = sdata.ShardStore(args.shards, args.hf_token)
+            smeta, shards = sdata.scan(store, shard_cache)
+            sdata.check_tokenizer(store, smeta, tok, cfg.vocab_size, shard_cache)
+            if saved_data:
+                plan, position = saved_data["plan"], saved_data["position"]
+                if saved_data["source"] != store.id:
+                    print(f"[shards] WARNING: source changed: {saved_data['source']} -> {store.id} "
+                          f"(shard paths and sizes must still match)")
+                if args.shard_mix != plan["mix"]:
+                    print(f"[shards] keeping the saved --shard-mix {plan['mix']}")
+                added = sdata.update_plan(plan, shards, smeta, B, T, args.seed)
+                print(f"[shards] resuming at group {position['group'] + 1}/{len(plan['groups'])}, "
+                      f"batch {position['batch']} ({added} new shards appended)")
+            else:
+                plan = sdata.make_plan(shards, args.shard_mix, smeta, B, T, args.seed)
+                position = {"group": 0, "batch": 0}
+        except ValueError as e:
+            sys.exit(f"[shards] {e}")
+        total_tokens = sum(plan["tokens"].values())
+        print(f"[shards] {len(plan['tokens'])} shards, {total_tokens / 1e9:.3f}B tokens, "
+              f"{len(plan['groups'])} groups of up to {plan['mix']}")
+        if args.val_data:
+            vsrc = open_source(args.val_data)
+            val_rows, _, _ = pdata.build_or_load(vsrc, T, pad_id, args.seed, 0.0, 0, fp(args.val_data),
+                                                 args.cache_dir or str(Path(args.val_data).parent))
+        else:
+            print("[shards] no --val-data: validation is off")
+    else:
+        src = open_source(args.data)
+        print(f"[data] {len(src)} documents in {args.data}")
+        cache_dir = args.cache_dir or str(Path(args.data).parent)
+        if args.val_data:
+            train_rows, _, tm = pdata.build_or_load(src, T, pad_id, args.seed, 0.0, 0, fp(args.data), cache_dir)
+            vsrc = open_source(args.val_data)
+            val_rows, _, _ = pdata.build_or_load(vsrc, T, pad_id, args.seed, 0.0, 0, fp(args.val_data), cache_dir)
+        else:
+            train_rows, val_rows, tm = pdata.build_or_load(src, T, pad_id, args.seed, args.val_split,
+                                                           args.val_max_docs, fp(args.data), cache_dir)
+        n_rows = len(train_rows)
+
+        if args.freeze_unseen_vocab:
+            used_mask = pdata.used_vocab_mask(train_rows, cfg.vocab_size, tok.all_special_ids).to(device)
+            print(f"[vocab] {int(used_mask.sum())}/{cfg.vocab_size} vocab rows appear in the data; "
+                  f"gradient of the rest is zeroed")
 
     # ---- step budget -----------------------------------------------------------
     tokens_per_step = B * T * accum
@@ -311,14 +362,19 @@ def train(args):
     if args.tokens:
         steps = math.ceil(args.tokens / tokens_per_step)
     steps = steps or 50000
-    steps_per_epoch = max(1, (n_rows // B) // accum)
-    epochs = steps / steps_per_epoch
-    print(f"[budget] {tokens_per_step:,} tokens/optimizer-step ({B} rows x {T} x accum {accum}); "
-          f"{steps} steps = {steps * tokens_per_step / 1e9:.2f}B tokens = {epochs:.2f} epochs over "
-          f"{tm['train_real'] / 1e9:.2f}B real tokens ({steps_per_epoch} steps/epoch)")
-    if args.max_epochs > 0 and epochs > args.max_epochs:
-        steps = int(steps_per_epoch * args.max_epochs)
-        print(f"[budget] clipped to --max-epochs {args.max_epochs}: {steps} steps (pass --max-epochs 0 to disable)")
+    if plan is not None:
+        print(f"[budget] {tokens_per_step:,} tokens/optimizer-step ({B} rows x {T} x accum {accum}); "
+              f"{steps} steps = {steps * tokens_per_step / 1e9:.3f}B tokens; shards are read once "
+              f"({total_tokens / 1e9:.3f}B available in total)")
+    else:
+        steps_per_epoch = max(1, (n_rows // B) // accum)
+        epochs = steps / steps_per_epoch
+        print(f"[budget] {tokens_per_step:,} tokens/optimizer-step ({B} rows x {T} x accum {accum}); "
+              f"{steps} steps = {steps * tokens_per_step / 1e9:.2f}B tokens = {epochs:.2f} epochs over "
+              f"{tm['train_real'] / 1e9:.2f}B real tokens ({steps_per_epoch} steps/epoch)")
+        if args.max_epochs > 0 and epochs > args.max_epochs:
+            steps = int(steps_per_epoch * args.max_epochs)
+            print(f"[budget] clipped to --max-epochs {args.max_epochs}: {steps} steps (pass --max-epochs 0 to disable)")
 
     if args.auto_resume and start_step >= steps:
         print(f"[auto-resume] state is at step {start_step} >= {steps} total steps: run already complete, nothing to do")
@@ -326,7 +382,12 @@ def train(args):
             rsync.wait()
         return
 
-    meta = {"data_path": args.data, "data_sha256": None, "tokenizer_hf": args.tokenizer,
+    if plan is not None and position["group"] >= len(plan["groups"]):
+        print(f"[shards] every shard is already trained on (step {start_step}/{steps}). "
+              f"Upload more shards and re-run.")
+        return
+
+    meta = {"data_path": args.data or store.id, "data_sha256": None, "tokenizer_hf": args.tokenizer,
             "phase": args.phase, "teacher_hf": None, "seed": args.seed,
             "optimizer": {"type": "AdamW", "lr": args.lr, "betas": [0.9, args.beta2], "eps": 1e-6,
                           "warmup_steps": args.warmup_steps, "weight_decay": args.weight_decay},
@@ -340,8 +401,15 @@ def train(args):
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    loader = pdata.PackedLoader(train_rows, B, args.seed, doc_aware, need_seg,
-                                start_micro=start_step * accum, pin=(device == "cuda"))
+    if plan is not None:
+        loader = sdata.ShardLoader(store, plan, pad_id, shard_cache, position, doc_aware, need_seg,
+                                   pin=(device == "cuda"))
+    else:
+        loader = pdata.PackedLoader(train_rows, B, args.seed, doc_aware, need_seg,
+                                    start_micro=start_step * accum, pin=(device == "cuda"))
+
+    def data_state():       # position after the last COMPLETED optimizer step
+        return None if plan is None else {"source": store.id, "plan": plan, "position": position}
     it = iter(loader)
     z = lambda: torch.zeros((), device=device)
     s_loss, s_think, c_think, s_ans, c_ans = z(), z(), z(), z(), z()
@@ -354,12 +422,18 @@ def train(args):
     if args.auto_resume:
         stop = hfr.StopFlag()               # Ctrl-C / SIGTERM -> save + upload at the next step boundary
 
+    exhausted, done, saved_step = False, start_step, start_step
     for step in range(start_step, steps):
         lr = cosine_lr(step, args.warmup_steps, steps, args.lr, lr_min)
         for g in opt.param_groups:
             g["lr"] = lr
+        pending_pos = None
         for _ in range(accum):
-            b = next(it)
+            b = next(it, None)
+            if b is None:
+                exhausted = True
+                break
+            pending_pos = b.get("data_pos")
             real_tokens += b["n_real"]
             b = pdata.to_device(b, device)
             loss, per_tok, ans = micro_loss(model, b, args, args.ce_chunk)
@@ -368,6 +442,10 @@ def train(args):
                 s_loss += loss.detach()
                 s_think += per_tok[~ans].sum(); c_think += (~ans).sum()
                 s_ans += per_tok[ans].sum();    c_ans += ans.sum()
+        if exhausted:
+            opt.zero_grad(set_to_none=True)     # drop the incomplete step; its data is read again later
+            break
+        position = pending_pos
         if used_mask is not None:
             g = model.token_embd.weight.grad
             if g is not None:
@@ -412,22 +490,31 @@ def train(args):
                 if args.early_stop_patience > 0 and bad >= args.early_stop_patience:
                     print(f"[early-stop] no val improvement in {bad} checks (best step {best_step})")
                     save_all(model, opt, done, last_loss, out_dir, cfg, meta, hf, args.save_state, args.hf_upload_state,
-                             rsync)
+                             rsync, data_state())
                     break
 
         stopping = stop is not None and stop.flag
         if done % args.save_every == 0 or done == steps or stopping:
             save_all(model, opt, done, last_loss, out_dir, cfg, meta, hf, args.save_state, args.hf_upload_state,
-                             rsync)
+                             rsync, data_state())
+            saved_step = done
         if stopping:
             print(f"[stop] saved state at step {done}; exiting (re-run the same command to resume)")
             break
     loader.close()
+    if exhausted:
+        if plan is None:
+            raise RuntimeError("data loader ended unexpectedly")
+        if done > saved_step:
+            save_all(model, opt, done, last_loss, out_dir, cfg, meta, hf, args.save_state,
+                     args.hf_upload_state, rsync, data_state())
+        print(f"[shards] out of data at step {done}/{steps}. Upload more shards and re-run the same "
+              f"command to continue.")
     print("[train] done")
     if rsync is not None:
         rsync.wait()                        # make sure the final state is on the Hub before exporting
 
-    if not args.no_auto_export and not (stop is not None and stop.flag):
+    if not args.no_auto_export and not exhausted and not (stop is not None and stop.flag):
         final = sorted(out_dir.glob("ckpt_[0-9]*.pt"))[-1]
         tnf.export_gguf(str(final), str(out_dir / "nanity_final.gguf"),
                         tokenizer_source_gguf=args.tokenizer_gguf,
@@ -489,6 +576,13 @@ def main():
     a("--phase", choices=["warmup", "distill", "finetune"], default="warmup",
       help="label only (plain CE in all phases here)")
     a("--data"); a("--val-data", dest="val_data"); a("--out", default="checkpoints/nanity")
+    a("--shards", help="train from stream_tokenize.py shards: hf://owner/dataset-repo[/subfolder] or a local "
+                       "folder. Reads every shard once and resumes at the saved position.")
+    a("--shard-mix", dest="shard_mix", type=int, default=4,
+      help="shards shuffled together as one group (fixed when the run starts)")
+    a("--shard-cache", dest="shard_cache", help="scratch folder for shard downloads/packing (default: ./shard_cache)")
+    a("--shard-start-fresh", dest="shard_start_fresh", action="store_true",
+      help="allow resuming a checkpoint without a saved shard position, reading shards from the start")
     a("--resume", help="state_*.pt (full) or ckpt_*.pt / old-trainer .pt (weights; optimizer best-effort)")
     a("--resume-step", dest="resume_step", type=int, default=None)
     a("--tokenizer", default="microsoft/Phi-4-mini-instruct")
