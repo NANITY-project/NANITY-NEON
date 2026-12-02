@@ -253,7 +253,12 @@ def batch_from_arrays(ids, fl, seg, doc_aware: bool, need_seg: bool = False):
         starts = np.flatnonzero(is_start.ravel())
         cu = np.concatenate([starts, [B * T]]).astype(np.int32)
         out["cu"] = torch.from_numpy(cu)
-        out["max_seqlen"] = int(np.diff(cu).max())
+        # flash-attn's Triton AMD kernels autotune/compile per distinct max_seqlen. The exact
+        # longest document changes every batch, which re-tuned the kernel nearly every step
+        # (~half the run time). Round up to a multiple of 2048 (an upper bound is valid):
+        # at most T/2048 distinct values, so each is tuned once.
+        m = int(np.diff(cu).max())
+        out["max_seqlen"] = min(-(-m // 2048) * 2048, T)
     if need_seg:
         out["seg"] = torch.from_numpy(seg.astype(np.int32))
     return out
